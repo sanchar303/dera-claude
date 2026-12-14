@@ -1,0 +1,178 @@
+name: Build Dera Nepal Mobile Apps
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+# A newer push replaces an older build that is still running.
+concurrency:
+  group: build-mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # contents: write lets this job refresh the rolling "latest" release below (uses the built-in token, no secrets).
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies and build local app bundle
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          if [[ -f native-config/android/google-services.json ]]; then
+            echo "VITE_PUSH_ANDROID_CONFIGURED=true" >> "$GITHUB_ENV"
+            export VITE_PUSH_ANDROID_CONFIGURED=true
+          else
+            echo "VITE_PUSH_ANDROID_CONFIGURED=false" >> "$GITHUB_ENV"
+            export VITE_PUSH_ANDROID_CONFIGURED=false
+            echo "::warning::Android Firebase client config is not present. The APK will build without FCM registration."
+          fi
+          export VITE_PUSH_IOS_CONFIGURED=false
+          npm run build
+          npx cap add android
+          if [[ -f native-config/android/google-services.json ]]; then
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = json.loads(Path('native-config/android/google-services.json').read_text(encoding='utf-8'))
+          package_names = [client.get('client_info', {}).get('android_client_info', {}).get('package_name') for client in config.get('client', [])]
+          if 'np.com.deranepal.app' not in package_names:
+              raise SystemExit('google-services.json must include Android package np.com.deranepal.app.')
+          PY
+            install -D native-config/android/google-services.json android/app/google-services.json
+          fi
+          npm run assets:android
+          python3 native-scripts/configure-android.py
+          npx cap sync android
+
+      - name: Build Android APK with Maven rate-limit retry
+        working-directory: android
+        shell: bash
+        run: |
+          chmod +x gradlew
+          for attempt in 1 2 3; do
+            set +e
+            ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/dera-gradle.log"
+            result=${PIPESTATUS[0]}
+            set -e
+            if [[ "$result" -eq 0 ]]; then exit 0; fi
+            if ! grep -Eqi 'HTTP 429|status code 429|Too Many Requests' "$RUNNER_TEMP/dera-gradle.log"; then
+              exit "$result"
+            fi
+            if [[ "$attempt" -eq 3 ]]; then exit "$result"; fi
+            echo "Maven Central rate limit detected. Retrying after backoff (attempt $attempt/3)."
+            sleep $((attempt * 35))
+          done
+
+      - name: Name the APK
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          cp android/app/build/outputs/apk/debug/app-debug.apk DeraNepal-Android.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeraNepal-Android-v${{ env.APP_VERSION }}-debug
+          path: DeraNepal-Android.apk
+          if-no-files-found: error
+          retention-days: 21
+
+      # A permanent download link that never expires and needs no GitHub login:
+      #   https://github.com/<owner>/<repo>/releases/latest/download/DeraNepal-Android.apk
+      - name: Publish APK to the "latest" release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes >/dev/null 2>&1 || true
+          gh release create latest DeraNepal-Android.apk \
+            --target "$GITHUB_SHA" \
+            --title "Dera Nepal ${APP_VERSION} (Android)" \
+            --notes "Android build ${APP_VERSION} from commit ${GITHUB_SHA::7}. Open this page on your phone, download DeraNepal-Android.apk and allow installs from your browser when Android asks." \
+            --latest
+
+  build-ios:
+    name: iOS device build (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      # Capacitor 9 generates a Swift Package Manager project: there is no Podfile and no .xcworkspace.
+      - name: Install dependencies and build local app bundle
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          export VITE_PUSH_ANDROID_CONFIGURED=false
+          export VITE_PUSH_IOS_CONFIGURED=false
+          npm run build
+          npx cap add ios
+          npm run assets:ios
+          bash native-scripts/configure-ios.sh
+          npx cap sync ios
+
+      - name: Compile unsigned iOS application
+        shell: bash
+        run: |
+          xcodebuild -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build/derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+          APP_PATH="$PWD/build/derived/Build/Products/Release-iphoneos/App.app"
+          test -d "$APP_PATH"
+          # An .ipa is a zip of Payload/App.app. This one is unsigned: sideloading tools such as
+          # AltStore or Sideloadly re-sign it with your own Apple ID, and Xcode can sign it for TestFlight.
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../../DeraNepal-iOS-unsigned.ipa Payload)
+
+      - name: Upload unsigned iOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeraNepal-iOS-unsigned-ipa
+          path: DeraNepal-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 21
